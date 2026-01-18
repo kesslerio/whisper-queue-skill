@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Sequential Whisper transcription queue
+# Ensures only one Whisper process runs at a time
+
+set -euo pipefail
+
+LOCK_FILE="/tmp/whisper-queue.lock"
+QUEUE_DIR="/tmp/whisper-queue"
+LOG_FILE="/tmp/whisper-queue.log"
+
+mkdir -p "$QUEUE_DIR"
+
+# Function to log with timestamp
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$LOG_FILE"
+}
+
+# Clean up on exit
+cleanup() {
+    if [[ -d "$LOCK_FILE" ]]; then
+        local lock_pid=$(cat "$LOCK_FILE/pid" 2>/dev/null || echo "")
+        if [[ "$lock_pid" == "$$" ]]; then
+            rm -rf "$LOCK_FILE"
+            log "Released lock (PID $$)"
+        fi
+    fi
+}
+trap cleanup EXIT
+
+# Acquire lock (wait if needed)
+acquire_lock() {
+    local wait_count=0
+    while ! mkdir "$LOCK_FILE" 2>/dev/null; do
+        if [[ $wait_count -eq 0 ]]; then
+            log "Waiting for lock... (another Whisper process is running)"
+        fi
+        sleep 2
+        ((wait_count++))
+        
+        # Timeout after 10 minutes
+        if [[ $wait_count -gt 300 ]]; then
+            log "ERROR: Lock timeout after 10 minutes"
+            exit 1
+        fi
+    done
+    echo "$$" > "$LOCK_FILE/pid"
+    log "Acquired lock (PID $$)"
+}
+
+# Main execution
+main() {
+    if [[ $# -eq 0 ]]; then
+        echo "Usage: whisper-queue <audio-file> [whisper-args...]"
+        echo "Example: whisper-queue audio.ogg --model small --output_format txt --output_dir /tmp"
+        exit 1
+    fi
+    
+    local audio_file="$1"
+    shift
+    
+    if [[ ! -f "$audio_file" ]]; then
+        log "ERROR: Audio file not found: $audio_file"
+        exit 1
+    fi
+    
+    # Auto-select model based on file size (if not specified)
+    local auto_model=""
+    if [[ ! " $* " =~ " --model " ]]; then
+        local file_size=$(stat -f%z "$audio_file" 2>/dev/null || stat -c%s "$audio_file" 2>/dev/null)
+        local threshold=$((100 * 1024))  # 100KB
+        
+        if [[ $file_size -lt $threshold ]]; then
+            auto_model="--model medium"
+            log "Auto-selected: medium model (file size: $((file_size / 1024))KB < 100KB)"
+        else
+            auto_model="--model small"
+            log "Auto-selected: small model (file size: $((file_size / 1024))KB >= 100KB)"
+        fi
+    fi
+    
+    log "Queuing: $audio_file (args: $auto_model $*)"
+    
+    # Acquire lock
+    acquire_lock
+    
+    # Run Whisper
+    log "Starting transcription: $audio_file"
+    local start_time=$(date +%s)
+    
+    if whisper "$audio_file" $auto_model "$@" 2>&1 | tee -a "$LOG_FILE"; then
+        local end_time=$(date +%s)
+        local duration=$((end_time - start_time))
+        log "Completed: $audio_file (${duration}s)"
+    else
+        local exit_code=$?
+        log "ERROR: Whisper failed with exit code $exit_code"
+        exit $exit_code
+    fi
+}
+
+main "$@"
